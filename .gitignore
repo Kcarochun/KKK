@@ -1,0 +1,21 @@
+# Byte-compiled / caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Model weights, datasets, logs & local symlinks
+weights/
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.gguf
+*.jsonl
+*.log
+llama.cpp
