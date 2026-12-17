@@ -8,17 +8,21 @@ __pycache__/
 .venv/
 venv/
 env/
-
-# Model weights, datasets, logs & local symlinks
-weights/
-*.pt
-*.pth
-*.bin
-*.safetensors
-*.gguf
-*.jsonl
-*.log
-llama.cpp
-
 .venv
 venv
+env
+
+# Model weights, datasets, logs & local symlinks
+llama.cpp
+
+# weights/
+# *.pt
+# *.pth
+# *.bin
+# *.safetensors
+# *.gguf
+# *.jsonl
+*.log
+1.txt
+
+
