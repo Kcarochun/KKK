@@ -19,3 +19,6 @@ weights/
 *.jsonl
 *.log
 llama.cpp
+
+.venv
+venv
