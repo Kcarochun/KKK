@@ -27,6 +27,7 @@ class BeaconQueue:
         self.tail_wb: Optional[torch.Tensor] = None
         self.is_seeded: bool = False
         self.total_stream_seen: float = 0.0
+        self.pending_candidates: Optional[tuple] = None
 
     def reset(self, device: torch.device) -> None:
         m, l_tok = self.cfg.beacon_queue_slots, self.cfg.beacon_token_len
@@ -45,6 +46,7 @@ class BeaconQueue:
         self.tail_wb = torch.zeros((ov,), dtype=torch.float32, device=device)
         self.is_seeded = False
         self.total_stream_seen = 0.0
+        self.pending_candidates = None
 
     def _ensure(self, device: torch.device) -> None:
         if self.beacon_k is None or self.beacon_k.device != device:
@@ -59,6 +61,7 @@ class BeaconQueue:
         m_sys: Optional[torch.Tensor] = None,
         m_ws: Optional[torch.Tensor] = None,
         m_wb: Optional[torch.Tensor] = None,
+        ocean_res: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Обновляет фон Z1_64, отбирает до 4 кандидатов (SCORE_WIN=32) и возвращает w_nov [1, T, H_kv]."""
         dev = k_nope.device
@@ -75,6 +78,9 @@ class BeaconQueue:
         bg_dir = F.normalize(self.Z1_64, p=2, dim=-1, eps=1e-6)
         cos_sim = torch.einsum("thc,hc->th", kn64, bg_dir)
         nov = torch.clamp(1.0 - cos_sim, self.cfg.novelty_min, self.cfg.novelty_max)
+        if ocean_res is not None:
+            excess_oc = torch.clamp(ocean_res.to(dev).float() - 1.0, min=0.0, max=3.0).unsqueeze(-1)
+            nov = nov / (1.0 + excess_oc)
         w_nov = nov * nov
 
         if t_len >= self.cfg.beacon_token_len:
@@ -97,6 +103,50 @@ class BeaconQueue:
                 return cand
         return start_idx
 
+    @torch.no_grad()
+    def apply_pending(self) -> bool:
+        """Применяет отложенных 4 кандидатов предыдущего окна перед новым окном (60 Group A + 4 Group B)."""
+        if self.pending_candidates is None:
+            return False
+        a_ck, a_cv, a_rep, c_scores, a_pos, span_len = self.pending_candidates
+        self.pending_candidates = None
+        dev = a_ck.device
+        self._ensure(dev)
+        h_kv = self.n_kv_heads
+        m_slots = self.cfg.beacon_queue_slots
+        n_new = a_ck.shape[0]
+
+        if not self.is_seeded:
+            self.beacon_k[:n_new].copy_(a_ck)
+            self.beacon_v[:n_new].copy_(a_cv)
+            self.beacon_krep[:n_new].copy_(a_rep)
+            self.beacon_prom.zero_()
+            self.beacon_prom[:n_new].copy_(c_scores)
+            self.slot_pos[:n_new].copy_(a_pos)
+            self.is_seeded = True
+        else:
+            tau = self.cfg.ocean_tau_base + self.cfg.ocean_tau_slope * max(self.total_stream_seen, float(span_len))
+            decay = math.exp(-float(span_len) / tau)
+            prom_d = self.beacon_prom * decay
+            gbias = torch.where(torch.arange(m_slots, device=dev) < self.cfg.beacon_group_a_size, self.cfg.beacon_group_a_bias, 0.0)
+            sc_64 = torch.where(
+                self.slot_pos >= 0,
+                prom_d - self.cfg.beacon_redundancy_weight * (self.red_vec / float(m_slots)) + gbias,
+                torch.tensor(-1e9, device=dev),
+            )
+            keep_a = m_slots - n_new  # 60 слотов Group A
+            top_a = torch.topk(sc_64, k=keep_a).indices
+
+            self.beacon_k.copy_(torch.cat([self.beacon_k[top_a], a_ck], dim=0))
+            self.beacon_v.copy_(torch.cat([self.beacon_v[top_a], a_cv], dim=0))
+            self.beacon_krep.copy_(torch.cat([self.beacon_krep[top_a], a_rep], dim=0))
+            self.beacon_prom.copy_(torch.cat([prom_d[top_a], c_scores], dim=0))
+            self.slot_pos.copy_(torch.cat([self.slot_pos[top_a], a_pos], dim=0))
+
+        sim_mat = torch.matmul(self.beacon_krep, self.beacon_krep.t()) / float(h_kv)
+        self.red_vec.copy_(sim_mat.sum(dim=-1))
+        return True
+
     def _select_and_rotate(
         self,
         k_cur: torch.Tensor,
@@ -107,6 +157,7 @@ class BeaconQueue:
         bg_dir: torch.Tensor,
         rope_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
     ) -> None:
+        """Отбирает 4 кандидата из текущего окна и ставит в отложенный буфер до следующего окна."""
         dev = k_cur.device
         t_len, h_kv, d = k_cur.shape
         ov, l_tok, w_sz = self.cfg.beacon_stream_overlap, self.cfg.beacon_token_len, self.cfg.beacon_score_win
@@ -121,8 +172,8 @@ class BeaconQueue:
         nv = torch.clamp(1.0 - cs, self.cfg.novelty_min, self.cfg.novelty_max)
         imp_1d = (nv * nv).sum(dim=-1) * st_m
 
-        lo_bound = ov if not self.is_seeded else self.cfg.beacon_edge_left
-        hi_bound = (t_s - l_tok) if not self.is_seeded else (self.cfg.beacon_edge_left + t_len - 1)
+        lo_bound = ov if (not self.is_seeded and self.pending_candidates is None) else self.cfg.beacon_edge_left
+        hi_bound = (t_s - l_tok) if (not self.is_seeded and self.pending_candidates is None) else (self.cfg.beacon_edge_left + t_len - 1)
         if hi_bound < lo_bound:
             return
 
@@ -138,67 +189,19 @@ class BeaconQueue:
             c_sc.append(float(win_sc[idx].item()))
             cur_sc = cur_sc.masked_fill((pos_grid - float(idx)).abs() < self.cfg.beacon_nms_radius, -1e9)
 
-        c_starts = torch.tensor(c_rel, dtype=torch.long, device=dev)
         c_scores = torch.tensor(c_sc, dtype=torch.float32, device=dev)
         offsets = torch.arange(l_tok, dtype=torch.long, device=dev).unsqueeze(0)
-        idx_mat = c_starts.unsqueeze(1) + offsets  # [4, 64]
-
-        ck_raw = st_k[idx_mat]  # [4, 64, H_kv, D]
-        cv_raw = st_v[idx_mat].to(torch.float32)
-        ckn_raw = st_kn[idx_mat]
         anc = torch.arange(self.cfg.beacon_anchor_pos, self.cfg.beacon_anchor_pos + l_tok, device=dev).expand(4, l_tok)
-        ck_rot = rope_fn(ck_raw, anc).to(torch.float32)
 
-        rep = F.normalize(ckn_raw[:, : self.cfg.beacon_head_len].sum(dim=1), p=2, dim=-1, eps=1e-6).reshape(4, -1)
-        c_pos = c_starts - ov + int(self.total_stream_seen)
+        al_starts = [self._align_word_boundary(c_rel[k], st_wb, lo_bound, t_s - l_tok) for k in range(4)]
+        a_st_t = torch.tensor(al_starts, dtype=torch.long, device=dev)
+        a_idx = a_st_t.unsqueeze(1) + offsets
+        a_ck = rope_fn(st_k[a_idx], anc).to(torch.float32)
+        a_cv = st_v[a_idx].to(torch.float32)
+        a_rep = F.normalize(st_kn[a_idx].sum(dim=1), p=2, dim=-1, eps=1e-6).reshape(4, -1)
+        a_pos = a_st_t - ov + int(self.total_stream_seen)
 
-        def _build_aligned(win_mask: list[int]):
-            al_starts = [self._align_word_boundary(c_rel[k], st_wb, lo_bound, t_s - l_tok) for k in win_mask]
-            a_st_t = torch.tensor(al_starts, dtype=torch.long, device=dev)
-            a_idx = a_st_t.unsqueeze(1) + offsets
-            a_ck = rope_fn(st_k[a_idx], anc[: len(win_mask)]).to(torch.float32)
-            a_cv = st_v[a_idx].to(torch.float32)
-            a_rep = F.normalize(st_kn[a_idx][:, : self.cfg.beacon_head_len].sum(dim=1), p=2, dim=-1, eps=1e-6).reshape(len(win_mask), -1)
-            a_pos = a_st_t - ov + int(self.total_stream_seen)
-            return a_ck, a_cv, a_rep, a_pos
-
-        if not self.is_seeded:
-            n_c = ck_rot.shape[0]
-            a_ck, a_cv, a_rep, a_pos = _build_aligned(list(range(n_c)))
-            self.beacon_k[:n_c].copy_(a_ck)
-            self.beacon_v[:n_c].copy_(a_cv)
-            self.beacon_krep[:n_c].copy_(a_rep)
-            self.beacon_prom.zero_()
-            self.beacon_prom[:n_c].copy_(c_scores)
-            self.slot_pos[:n_c].copy_(a_pos)
-            self.is_seeded = True
-        else:
-            m_slots = self.cfg.beacon_queue_slots
-            tau = self.cfg.ocean_tau_base + self.cfg.ocean_tau_slope * (self.total_stream_seen + float(t_len))
-            decay = math.exp(-float(t_len) / tau)
-            prom_d = self.beacon_prom * decay
-            gbias = torch.where(torch.arange(m_slots, device=dev) < self.cfg.beacon_group_a_size, self.cfg.beacon_group_a_bias, 0.0)
-            sc_64 = torch.where(self.slot_pos >= 0, prom_d - self.cfg.beacon_redundancy_weight * (self.red_vec / float(m_slots)) + gbias, torch.tensor(-1e9, device=dev))
-            keep = torch.topk(torch.cat([sc_64, c_scores], dim=0), m_slots).indices
-            winners = [int(idx.item()) - m_slots for idx in keep if int(idx.item()) >= m_slots]
-            if winners:
-                a_ck, a_cv, a_rep, a_pos = _build_aligned(winners)
-                win_map = {w_i: pos_i for pos_i, w_i in enumerate(winners)}
-                remap = torch.tensor([int(k.item()) if int(k.item()) < m_slots else (m_slots + win_map[int(k.item()) - m_slots]) for k in keep], device=dev)
-                self.beacon_k.copy_(torch.cat([self.beacon_k, a_ck], dim=0)[remap])
-                self.beacon_v.copy_(torch.cat([self.beacon_v, a_cv], dim=0)[remap])
-                self.beacon_krep.copy_(torch.cat([self.beacon_krep, a_rep], dim=0)[remap])
-                self.beacon_prom.copy_(torch.cat([prom_d, c_scores], dim=0)[keep])
-                self.slot_pos.copy_(torch.cat([self.slot_pos, a_pos], dim=0)[remap])
-            else:
-                self.beacon_k.copy_(self.beacon_k[keep])
-                self.beacon_v.copy_(self.beacon_v[keep])
-                self.beacon_krep.copy_(self.beacon_krep[keep])
-                self.beacon_prom.copy_(prom_d[keep])
-                self.slot_pos.copy_(self.slot_pos[keep])
-
-        sim_mat = torch.matmul(self.beacon_krep, self.beacon_krep.t()) / float(h_kv)
-        self.red_vec.copy_(sim_mat.sum(dim=-1))
+        self.pending_candidates = (a_ck, a_cv, a_rep, c_scores, a_pos, t_len)
 
     def read(self, q_roped: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Возвращает (out_b [B, T, H, D], lse_bc [B, T, H], b_probs [B, H, T, 4096])."""
@@ -209,6 +212,9 @@ class BeaconQueue:
         n_gqa = n_heads // n_kv
         m_slots, l_tok = self.cfg.beacon_queue_slots, self.cfg.beacon_token_len
         tot_kv = m_slots * l_tok
+
+        if t_len < l_tok and self.pending_candidates is not None:
+            self.apply_pending()
 
         if not self.is_seeded:
             z_out = torch.zeros_like(q_roped)
@@ -250,8 +256,11 @@ class BeaconQueue:
         return out_b, lse_bc, b_probs_out
 
     def diagnostics(self) -> Dict[str, float]:
-        if not self.is_seeded or self.beacon_prom is None:
-            return {"seeded": 0.0}
+        if self.beacon_k is None or self.beacon_prom is None:
+            return {"seeded": 0.0, "finite_ok": 1.0}
+        if not self.is_seeded:
+            finite_ok = bool(torch.isfinite(self.beacon_k).all())
+            return {"seeded": 0.0, "finite_ok": 1.0 if finite_ok else 0.0, "unique_positions": 1.0}
         finite_ok = bool(torch.isfinite(self.beacon_k).all() and torch.isfinite(self.beacon_prom).all())
         return {
             "seeded": 1.0,

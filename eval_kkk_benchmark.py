@@ -49,7 +49,7 @@ def _load_model_and_kkk(device_arg: str, weights_path: str, use_square: bool = F
     else:
         model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.float32, device_map="cpu", trust_remote_code=True)
 
-    cfg = KKKConfig(poly_dim=96, sys_temp=0.1, n_ctx=4096, n_batch=256, use_square_softmax=use_square)
+    cfg = KKKConfig(poly_dim=96, sys_temp=0.1, n_ctx=4096, n_batch=128, use_square_softmax=use_square)
     router = VocabRouter(tok)
     patch_lfm3_with_kkk(model, cfg=cfg, router=router)
     loaded = load_kkk_weights(model, weights_path)
@@ -86,6 +86,7 @@ def run_unit_tests() -> None:
     print("=== 3. UNIT TEST: BeaconQueue (overlap 72, 1D NMS > 64, 68->64, Top-K Softmax) ===")
     bq = BeaconQueue(cfg, 128, 4)
     for _ in range(12):
+        bq.apply_pending()
         bq.ingest(torch.randn(1, 512, 4, 128), torch.randn(1, 512, 4, 128), lambda x, p: x)
     out_b, w_bc, _ = bq.read(torch.randn(1, 8, 16, 128))
     diag = bq.diagnostics()

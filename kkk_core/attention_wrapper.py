@@ -96,6 +96,9 @@ class Lfm3KKKAttentionWrapper(nn.Module):
         if self.kk_compress.weight.device != mdev:
             self.kk_compress.to(mdev)
 
+        if not self.training:
+            self.beacons.apply_pending()
+
         if t_len > 1 and not self.training:
             kn_m = k_nope.to(mdev)
             v_m = v.to(mdev)
@@ -103,12 +106,14 @@ class Lfm3KKKAttentionWrapper(nn.Module):
             mw_m = m_ws.to(mdev) if m_ws is not None else None
             mb_m = m_wb.to(mdev) if m_wb is not None else None
             rope_m = (lambda x, p: self._apply_rope_chunk(x.to(dev), p.to(dev), rotary_emb).to(mdev)) if rotary_emb is not None else (lambda x, p: x)
-            w_nov = self.beacons.ingest(kn_m, v_m, rope_m, m_sys=ms_m, m_ws=mw_m, m_wb=mb_m)
-            self.harbor.update(kn_m, v_m, self.kk_compress, w_nov, role_mask=ms_m)
+            feats = self.ocean.prepare_features(kn_m, self.kk_compress)
+            cur_oc_res = self.ocean.resonance_from_features(*feats)
+            w_nov = self.beacons.ingest(kn_m, v_m, rope_m, m_sys=ms_m, m_ws=mw_m, m_wb=mb_m, ocean_res=cur_oc_res)
+            self.harbor.update(kn_m, v_m, self.kk_compress, w_nov, role_mask=ms_m, precomputed=feats)
             if self.ocean.tokens_seen <= 1e-6 and self.harbor.tokens_seen > 1e-6:
                 self.ocean.copy_from(self.harbor)
             user_m = (1.0 - ms_m) if ms_m is not None else None
-            self.ocean.update(kn_m, v_m, self.kk_compress, w_nov, role_mask=user_m)
+            self.ocean.update(kn_m, v_m, self.kk_compress, w_nov, role_mask=user_m, precomputed=feats)
 
         # 4. Чтение дальних эшелонов при достижении порога ACTIVATION_Z0 (всё в [B, T, 16, 128] ДО gate_proj и o_proj)
         z0_tot = self.harbor.tokens_seen + self.ocean.tokens_seen
@@ -144,7 +149,7 @@ class Lfm3KKKAttentionWrapper(nn.Module):
         fw_scaled = fw_raw * self.cfg.inv_temp
         lse_fw = torch.logsumexp(fw_scaled, dim=-1).permute(0, 3, 1, 2).reshape(bsz, t_len, self.n_heads)
         fw_probs = torch.softmax(fw_scaled, dim=-1)
-        out_fw = torch.einsum("bkgts,skd->btkgd", fw_probs, v_all.float()).reshape(bsz, t_len, self.n_heads, self.head_dim)
+        out_fw = torch.einsum("bkgts,bskd->btkgd", fw_probs, v_all.float()).reshape(bsz, t_len, self.n_heads, self.head_dim)
 
         out_bc_m, lse_bc_m, b_probs = self.beacons.read(q_roped.to(mdev))
         out_oc_m, rel_oc_m = read_poly_single(self.ocean, q_nope.to(mdev), self.kk_compress, self.n_gqa)

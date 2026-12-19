@@ -53,7 +53,7 @@ def split_session_tokens(tokenizer, rec: dict, max_hist_tokens: int = 8192) -> T
         last_user = [msgs[-1]]
 
     hist_txt = tokenizer.apply_chat_template(hist_msgs, tokenize=False, add_generation_prompt=False)
-    q_prompt_txt = tokenizer.apply_chat_template(last_user, tokenize=False, add_generation_prompt=True)
+    q_prompt_txt = tokenizer.apply_chat_template(last_user, tokenize=False, add_generation_prompt=True, enable_thinking=False)
     full_q_ans_txt = q_prompt_txt + target_ans + (tokenizer.eos_token or "")
 
     hist_ids = tokenizer(hist_txt, return_tensors="pt", add_special_tokens=False)["input_ids"]
@@ -190,9 +190,15 @@ def main() -> None:
                     p_ids = torch.arange(b_start, b_end, dtype=torch.long).unsqueeze(0)
                     model.model(hist_ids[:, b_start:b_end], position_ids=p_ids, use_cache=False)
 
-            # ФАЗА 2 (с градиентами): Подаём хвост Фарватера (до n_ctx) + qa_ids с use_cache=False (совместимо с gradient_checkpointing)
-            fw_tail_len = min(t_hist, cfg.n_ctx)
-            fw_tail = hist_ids[:, t_hist - fw_tail_len :]
+            # ФАЗА 2 (с градиентами): Исключаем system-блок из локального Фарватера (system живёт только в Гавани!)
+            sys_end_pos = 0
+            if router.im_end_id is not None:
+                ends = (hist_ids[0] == router.im_end_id).nonzero(as_tuple=True)[0]
+                if len(ends) > 0:
+                    sys_end_pos = int(ends[0].item()) + 1
+            non_sys_hist = hist_ids[:, sys_end_pos:]
+            fw_tail_len = min(non_sys_hist.shape[1], 2560)
+            fw_tail = non_sys_hist[:, non_sys_hist.shape[1] - fw_tail_len :]
             p2_ids = torch.cat([fw_tail, qa_ids], dim=1)
             p2_pos = torch.arange(t_hist - fw_tail_len, t_hist + t_qa, dtype=torch.long).unsqueeze(0)
 
@@ -253,7 +259,7 @@ def main() -> None:
 
             print(
                 f"[{(time.time()-t0)/3600:.2f}h/{args.hours:.0f}h | Ep {ep} | Step {step:04d} | cls={rec.get('task_class', 0)} | hist={t_hist} | ans={t_qa - ans_start}] "
-                f"ce={lv:.4f} | ema={ema_loss:.4f} | ortho={float(ortho_loss):.4f} | gates={gates} | {(time.time()-t0)/60:.1f}m",
+                f"ce={lv:.4f} | ema={ema_loss:.4f} | ortho={float(ortho_loss.detach()):.4f} | gates={gates} | {(time.time()-t0)/60:.1f}m",
                 flush=True,
             )
             if args.dry_run and step >= 2:

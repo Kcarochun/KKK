@@ -73,6 +73,27 @@ class PolyAccumulator:
         self.tokens_seen = float(other.tokens_seen)
 
     @torch.no_grad()
+    def prepare_features(self, k_nope: torch.Tensor, kk_compress: nn.Linear):
+        self._ensure(k_nope.device)
+        kn64 = extract_nope64(k_nope)
+        k_sub = kk_compress(kn64.to(kk_compress.weight.dtype)).float()
+        k_quad = compute_tri_quad(k_sub, self._tri_i, self._tri_j, self._tri_scale)
+        kn_full = F.normalize(k_nope.float(), p=2, dim=-1, eps=1e-5)
+        return kn_full, k_quad
+
+    @torch.no_grad()
+    def resonance_from_features(self, kn_full: torch.Tensor, k_quad: torch.Tensor) -> torch.Tensor:
+        t_len = kn_full.shape[1]
+        dev = kn_full.device
+        self._ensure(dev)
+        if self.tokens_seen <= 1.0:
+            return torch.ones((t_len,), dtype=torch.float32, device=dev)
+        z1_r = torch.einsum("bthd,hd->bth", kn_full * (1.0 / math.sqrt(self.head_dim)), self.Z1)
+        z2_r = torch.einsum("bthp,hp->bth", k_quad * (0.5 / float(self.poly_dim)), self.Z2)
+        den_r = z1_r + z2_r + self.Z0.view(1, 1, -1)
+        return (den_r / torch.clamp(self.Z0.view(1, 1, -1), min=1e-4))[0].mean(dim=-1)
+
+    @torch.no_grad()
     def update(
         self,
         k_nope: torch.Tensor,
@@ -80,6 +101,7 @@ class PolyAccumulator:
         kk_compress: nn.Linear,
         w_nov: torch.Tensor,
         role_mask: Optional[torch.Tensor] = None,
+        precomputed: Optional[tuple] = None,
     ) -> None:
         """
         k_nope: [B, T, H_kv, D], v: [B, T, H_kv, D],
@@ -98,10 +120,10 @@ class PolyAccumulator:
         if eff_tokens <= 0.0:
             return
 
-        kn64 = extract_nope64(k_nope)
-        k_sub = kk_compress(kn64.to(kk_compress.weight.dtype)).float()
-        k_quad = compute_tri_quad(k_sub, self._tri_i, self._tri_j, self._tri_scale)
-        kn_full = F.normalize(k_nope.float(), p=2, dim=-1, eps=1e-5)
+        if precomputed is not None:
+            kn_full, k_quad = precomputed
+        else:
+            kn_full, k_quad = self.prepare_features(k_nope, kk_compress)
         vf = v.float()
 
         if self.is_harbor:
