@@ -115,9 +115,10 @@ class Lfm3KKKAttentionWrapper(nn.Module):
             user_m = (1.0 - ms_m) if ms_m is not None else None
             self.ocean.update(kn_m, v_m, self.kk_compress, w_nov, role_mask=user_m, precomputed=feats)
 
-        # 4. Чтение дальних эшелонов при достижении порога ACTIVATION_Z0 (всё в [B, T, 16, 128] ДО gate_proj и o_proj)
+        # 4. Гибридное чтение: [Фарватер + нативные Маяки в хвосте SDPA] + полиномиальные [Гавань + Океан] на по-головных гейтах
         z0_tot = self.harbor.tokens_seen + self.ocean.tokens_seen
-        if z0_tot < self.cfg.activation_z0:
+        tail_kv = self.beacons.read_tail_kv(t_len, dev)
+        if z0_tot < self.cfg.activation_z0 and tail_kv is None:
             self.last_diag = {"active": 0.0, "z0_tot": z0_tot}
             return fw_out, attn_weights
 
@@ -135,36 +136,47 @@ class Lfm3KKKAttentionWrapper(nn.Module):
         if cache_obj is not None and hasattr(cache_obj, "layers") and self.layer_idx < len(cache_obj.layers):
             k_cache = cache_obj.layers[self.layer_idx].keys
             v_cache = cache_obj.layers[self.layer_idx].values
-            k_all = k_cache.transpose(1, 2) if (k_cache is not None and k_cache.numel() > 0) else k_roped
-            v_all = v_cache.transpose(1, 2) if (v_cache is not None and v_cache.numel() > 0) else v
+            k_fw = k_cache.transpose(1, 2) if (k_cache is not None and k_cache.numel() > 0) else k_roped
+            v_fw = v_cache.transpose(1, 2) if (v_cache is not None and v_cache.numel() > 0) else v
         else:
-            k_all, v_all = k_roped, v
+            k_fw, v_fw = k_roped, v
 
-        q_g = q_roped.float().view(bsz, t_len, self.n_kv_heads, self.n_gqa, self.head_dim)
-        fw_raw = torch.einsum("btkgd,bskd->bkgts", q_g, k_all.float()) * (1.0 / math.sqrt(self.head_dim))
-        if t_len > 1 and fw_raw.shape[-1] >= t_len:
-            s_tot = fw_raw.shape[-1]
-            c_mask = torch.triu(torch.ones((t_len, s_tot), dtype=torch.bool, device=dev), diagonal=s_tot - t_len + 1)
-            fw_raw = fw_raw.masked_fill(c_mask.view(1, 1, 1, t_len, s_tot), -1e9)
-        fw_scaled = fw_raw * self.cfg.inv_temp
-        lse_fw = torch.logsumexp(fw_scaled, dim=-1).permute(0, 3, 1, 2).reshape(bsz, t_len, self.n_heads)
-        fw_probs = torch.softmax(fw_scaled, dim=-1)
-        out_fw = torch.einsum("bkgts,bskd->btkgd", fw_probs, v_all.float()).reshape(bsz, t_len, self.n_heads, self.head_dim)
+        # Конкатенация нативных токенных маяков в хвост SDPA
+        if tail_kv is not None:
+            k_tail, v_tail = tail_kv
+            k_all = torch.cat([k_fw.to(in_dtype), k_tail.to(in_dtype)], dim=1)
+            v_all = torch.cat([v_fw.to(in_dtype), v_tail.to(in_dtype)], dim=1)
+            n_tail = k_tail.shape[1]
+        else:
+            k_all, v_all = k_fw.to(in_dtype), v_fw.to(in_dtype)
+            n_tail = 0
 
-        out_bc_m, lse_bc_m, b_probs = self.beacons.read(q_roped.to(mdev))
-        out_oc_m, rel_oc_m = read_poly_single(self.ocean, q_nope.to(mdev), self.kk_compress, self.n_gqa)
+        # Единый нативный SDPA по [Фарватер (причинный) + Маяки в хвосте (полностью видимые)]
+        q_sdpa = q_roped.transpose(1, 2)  # [B, 16, T, D]
+        k_sdpa = k_all.transpose(1, 2)    # [B, 4, S_fw + N_b, D]
+        v_sdpa = v_all.transpose(1, 2)    # [B, 4, S_fw + N_b, D]
+        s_fw = k_fw.shape[1]
+        s_tot = s_fw + n_tail
+
+        if t_len > 1:
+            attn_m = torch.zeros((1, 1, t_len, s_tot), dtype=in_dtype, device=dev)
+            if s_fw >= t_len:
+                c_mask = torch.triu(torch.ones((t_len, s_fw), dtype=torch.bool, device=dev), diagonal=s_fw - t_len + 1)
+                attn_m[:, :, :, :s_fw].masked_fill_(c_mask.view(1, 1, t_len, s_fw), float("-inf"))
+            out_sdpa = F.scaled_dot_product_attention(q_sdpa, k_sdpa, v_sdpa, attn_mask=attn_m, enable_gqa=True)
+        else:
+            out_sdpa = F.scaled_dot_product_attention(q_sdpa, k_sdpa, v_sdpa, is_causal=False, enable_gqa=True)
+        out_sdpa = out_sdpa.transpose(1, 2).float()  # [B, T, 16, 128]
+
+        # Полиномиальные Гавань и Океан на унифицированных по-головных сигмоид-гейтах
+        out_oc_m, _ = read_poly_single(self.ocean, q_nope.to(mdev), self.kk_compress, self.n_gqa)
         out_hb_m, _ = read_poly_single(self.harbor, q_nope.to(mdev), self.kk_compress, self.n_gqa)
-
-        out_bc, lse_bc, out_oc, out_hb = out_bc_m.to(dev), lse_bc_m.to(dev), out_oc_m.to(dev), out_hb_m.to(dev)
-        b_oc = self.ocean_gate.float().view(1, 1, self.n_heads)
-        lse_oc = torch.log(rel_oc_m.to(dev).clamp_min(1e-4)) * self.cfg.inv_temp + b_oc
-        if self.ocean.tokens_seen <= 1e-6:
-            lse_oc = torch.full_like(lse_fw, -1e9)
-
-        weights_3 = torch.softmax(torch.stack([lse_fw, lse_bc, lse_oc], dim=-1), dim=-1)
+        g_oc_h = torch.sigmoid(self.ocean_gate.float()).view(1, 1, self.n_heads, 1)
         g_hb_h = torch.sigmoid(self.harbor_gate.float()).view(1, 1, self.n_heads, 1)
-        head_out = weights_3[..., 0:1] * out_fw + weights_3[..., 1:2] * out_bc + weights_3[..., 2:3] * out_oc + g_hb_h * out_hb
 
+        head_out = out_sdpa + g_hb_h * out_hb_m.to(dev) + g_oc_h * out_oc_m.to(dev)
+
+        # Одно общее горлышко gate_proj + o_proj
         g_proj = torch.sigmoid(self.orig_attn.gate_proj(hidden_states)).view(bsz, t_len, self.n_heads, 1)
         final_out = self.orig_attn.o_proj((head_out.to(in_dtype) * g_proj).reshape(bsz, t_len, -1))
 
@@ -172,13 +184,9 @@ class Lfm3KKKAttentionWrapper(nn.Module):
             "active": 1.0,
             "z0_harbor": self.harbor.tokens_seen,
             "z0_ocean": self.ocean.tokens_seen,
-            "w_fw_mean": float(weights_3[..., 0].mean().item()),
-            "w_bc_mean": float(weights_3[..., 1].mean().item()),
-            "w_oc_mean": float(weights_3[..., 2].mean().item()),
+            "tail_beacon_tokens": float(n_tail),
+            "ocean_gate": float(g_oc_h.mean().item()),
             "harbor_gate": float(g_hb_h.mean().item()),
-            "top_slot": float(b_probs[:, :, -1, :].mean(dim=(0, 1)).view(self.cfg.beacon_queue_slots, self.cfg.beacon_token_len).sum(dim=-1).argmax().item()),
-            "top_prob": float(b_probs[:, :, -1, :].mean(dim=(0, 1)).view(self.cfg.beacon_queue_slots, self.cfg.beacon_token_len).sum(dim=-1).max().item()),
-            "last_bprobs": b_probs[:, :, -1, :].mean(dim=(0, 1)).view(self.cfg.beacon_queue_slots, self.cfg.beacon_token_len).sum(dim=-1).detach().cpu(),
         }
         return final_out, attn_weights
 

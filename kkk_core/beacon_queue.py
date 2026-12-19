@@ -203,6 +203,19 @@ class BeaconQueue:
 
         self.pending_candidates = (a_ck, a_cv, a_rep, c_scores, a_pos, t_len)
 
+    def read_tail_kv(self, t_len: int, device: torch.device) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        """Возвращает (k_tail [1, N_b, H_kv, D], v_tail [1, N_b, H_kv, D]) активных маяков для хвоста SDPA."""
+        if t_len < self.cfg.beacon_token_len and self.pending_candidates is not None:
+            self.apply_pending()
+        if not self.is_seeded or self.slot_pos is None:
+            return None
+        valid_slots = (self.slot_pos >= 0).nonzero(as_tuple=True)[0]
+        if valid_slots.numel() == 0:
+            return None
+        bk = self.beacon_k[valid_slots].reshape(1, -1, self.n_kv_heads, self.head_dim).to(device)
+        bv = self.beacon_v[valid_slots].reshape(1, -1, self.n_kv_heads, self.head_dim).to(device)
+        return bk, bv
+
     def read(self, q_roped: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Возвращает (out_b [B, T, H, D], lse_bc [B, T, H], b_probs [B, H, T, 4096])."""
         dev = q_roped.device
